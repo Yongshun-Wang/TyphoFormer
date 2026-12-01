@@ -32,7 +32,7 @@ from sklearn.model_selection import train_test_split
 
 
 # Configuration
-CSV_PATH = "HURDAT_2new_3000_with_descriptions_clean.csv" #"HURDAT_2new_3000_with_descriptions_clean.csv"is the generated csv by running generate_text_description_new.py
+CSV_PATH = "HURDAT_2new_3000_with_descriptions.csv" #"HURDAT_2new_3000_with_descriptions_clean.csv"is the generated csv by running generate_text_description_new.py
 EMB_DIR = "embedding_chunks"
 OUTPUT_DIR = "data"
 
@@ -44,6 +44,7 @@ TEST_RATIO = 0.15
 # Step 1. Load and validate CSV
 print(f"Loading CSV data: {CSV_PATH}")
 df = pd.read_csv(CSV_PATH)
+df.columns = df.columns.str.strip()  # 去掉原 CSV 列名前导空格（如 ' date' -> 'date'）
 
 
 # numerical feature columns that we want to use

@@ -9,20 +9,25 @@ Date: 2025-06-02
 """
 
 import os
+import re
+import json
 import time
+import urllib.request
 import backoff
 import pandas as pd
-from openai import OpenAI
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from tqdm import tqdm
 
 # =====================================================
 # Configuration
 INPUT_CSV = "HURDAT_2new_3000.csv"
 OUTPUT_CSV = INPUT_CSV.replace(".csv", "_with_descriptions.csv")
+MAX_ROWS = None      # 正式跑全量（如需测试可改为数字，如 5）
+MAX_WORKERS = 4      # 本地 Ollama 单卡建议设为 1，避免多并发抢占显存
+SAVE_EVERY = 20      # 每完成 20 条自动保存一次，支持断点续跑
 
-
-API_KEY = "Your_Own_OpenAI_API_Key" #place your own OpenAI API Keys here
-client = OpenAI(api_key=API_KEY)
-
+OLLAMA_URL = "http://localhost:11434/api/chat"
+MODEL_NAME = "qwen3.5:4b"
 
 # =====================================================
 # Build Enhanced Prompt
@@ -36,9 +41,9 @@ def build_prompt(row: pd.Series) -> str:
     # Convert all columns in the current row into a readable "key: value" block
     record_lines = []
     for col, val in row.items():
-        if pd.isna(val):
-            continue  # skip missing values
-        record_lines.append(f"{col}: {val}")
+        if col == "description" or pd.isna(val):
+            continue  # skip description column and missing values
+        record_lines.append(f"{col.strip()}: {val}")
     record_block = "\n".join(record_lines)
 
     # Knowledge-augmented prompt template
@@ -76,56 +81,102 @@ Now write the natural-language description:
 @backoff.on_exception(backoff.expo, Exception, max_tries=5)
 def generate_description(prompt: str) -> str:
     """
-    Call GPT-4o to generate the description for one record.
-    Automatically retries if API error occurs.
+    Call local Ollama (/api/chat) to generate the description for one record.
+    Disables thinking mode and sets num_ctx=2048 for fast local inference.
     """
-    response = client.chat.completions.create(
-        model="gpt-4o",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.3,
-        max_tokens=300
+    payload = {
+        "model": MODEL_NAME,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "think": False,
+        "options": {
+            "num_ctx": 2048,
+            "num_predict": 300,
+            "temperature": 0.3,
+        },
+    }
+    req = urllib.request.Request(
+        OLLAMA_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
     )
-    return response.choices[0].message.content.strip()
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    content = data.get("message", {}).get("content", "") or ""
+    # 兜底过滤可能残留的 <think>...</think> 标签
+    content = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+    return content
+
+
+def process_one(idx: int, prompt: str):
+    """Worker function for multi-threaded API calls."""
+    try:
+        desc = generate_description(prompt)
+        if not desc:
+            desc = "ERROR"
+    except Exception as e:
+        print(f"\nError on row {idx}: {e}")
+        desc = "ERROR"
+    return idx, desc
 
 
 # =====================================================
 # Main Processing Function
 def main():
-    print(f"Loading dataset: {INPUT_CSV}")
-    df = pd.read_csv(INPUT_CSV)
+    # 支持断点续跑：若输出文件已存在则直接读取
+    if os.path.exists(OUTPUT_CSV):
+        print(f"Resuming from existing file: {OUTPUT_CSV}")
+        df = pd.read_csv(OUTPUT_CSV)
+    else:
+        print(f"Loading dataset: {INPUT_CSV}")
+        df = pd.read_csv(INPUT_CSV)
     print(f"Loaded {len(df)} records.")
 
-    #descriptions = []
     if "description" not in df.columns:
-        df["description"] = [" "] * len(df)
-    
+        df["description"] = ""
+    df["description"] = df["description"].fillna("").astype(str)
+
+    limit = len(df) if MAX_ROWS is None else min(MAX_ROWS, len(df))
+
+    # 筛选尚未完成（为空或上次报错 ERROR）的行
+    pending = []
+    for idx in range(limit):
+        existing = df.at[idx, "description"].strip()
+        if not existing or existing == "ERROR":
+            pending.append((idx, build_prompt(df.iloc[idx])))
+
+    skipped = limit - len(pending)
+    print(f"Target rows: {limit} | Already done: {skipped} | Pending: {len(pending)} | Workers: {MAX_WORKERS}")
+
+    if not pending:
+        print("All target rows are already completed!")
+        return
+
     start_time = time.time()
+    processed = 0
+    errors = 0
 
-    for idx, row in df.iterrows():
-        prompt = build_prompt(row)
-        try:
-            desc = generate_description(prompt)
-        except Exception as e:
-            print(f"Error on row {idx}: {e}")
-            desc = "ERROR"
-        df.at[idx,"description"] = desc #update row by row
+    try:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = [executor.submit(process_one, idx, prompt) for idx, prompt in pending]
+            with tqdm(total=len(pending), desc="Generating descriptions", unit="row") as pbar:
+                for fut in as_completed(futures):
+                    idx, desc = fut.result()
+                    df.at[idx, "description"] = desc
+                    processed += 1
+                    if desc == "ERROR":
+                        errors += 1
+                    pbar.update(1)
 
-        # progress log
-        if (idx + 1) % 5 == 0:
-            print(f"Progress: {idx + 1}/{len(df)} records processed.")
+                    if processed % SAVE_EVERY == 0:
+                        df.to_csv(OUTPUT_CSV, index=False)
+    except KeyboardInterrupt:
+        print("\nInterrupted by user! Saving current progress...")
+    finally:
+        df.to_csv(OUTPUT_CSV, index=False)
 
-        # periodically save
-        if (idx + 1) % 10 == 0:
-            df.to_csv(OUTPUT_CSV, index=False)
-            print(f"Saved intermediate results ({idx + 1} rows).")
-
-        time.sleep(2)  # rate control
-
-    # Save final output
-    #df["description"] = descriptions
-    df.to_csv(OUTPUT_CSV, index=False)
     duration = time.time() - start_time
-    print(f"\n Completed! {len(df)} records processed in {duration/60:.2f} minutes.")
+    print(f"\nSaved {processed} newly processed records (errors: {errors}) in {duration:.1f}s ({duration/60:.2f} min).")
     print(f"Output file saved to: {OUTPUT_CSV}")
 
 

@@ -1,0 +1,7 @@
+# Data directory (excluded from git sync)
+data/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
